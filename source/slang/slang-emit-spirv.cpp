@@ -10527,6 +10527,48 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         }
     }
 
+    // Does `type` contain, directly or through arrays, pointers and enclosing structs, a
+    // struct field qualified `precise`? A `precise` qualifier on a field decorates the
+    // field's `IRStructKey` rather than any function-body value, so the seed scan must
+    // recognize values of such a struct type (and pointers to them, e.g. the local
+    // variable a `precise` field is stored through) to protect the field's contribution.
+    static bool typeContainsPreciseMember(IRType* type, HashSet<IRType*>& visited)
+    {
+        while (type)
+        {
+            if (!visited.add(type))
+                return false;
+            if (auto ptrType = as<IRPtrTypeBase>(type))
+                type = ptrType->getValueType();
+            else if (auto arrayType = as<IRArrayTypeBase>(type))
+                type = arrayType->getElementType();
+            else if (auto structType = as<IRStructType>(type))
+            {
+                for (auto field : structType->getFields())
+                {
+                    if (field->getKey()->findDecoration<IRPreciseDecoration>() ||
+                        typeContainsPreciseMember(field->getFieldType(), visited))
+                        return true;
+                }
+                return false;
+            }
+            else
+                return false;
+        }
+        return false;
+    }
+
+    bool typeContainsPreciseMember(IRType* type)
+    {
+        // Only a composite can hold a `precise` member, and the recursive walk pays for
+        // a `visited` set, so keep the per-instruction seed scan free for the common
+        // scalar/vector value.
+        if (!as<IRPtrTypeBase>(type) && !as<IRArrayTypeBase>(type) && !as<IRStructType>(type))
+            return false;
+        HashSet<IRType*> visited;
+        return typeContainsPreciseMember(type, visited);
+    }
+
     // Populate `m_preciseInsts` with every floating-point arithmetic instruction that
     // transitively contributes to a `precise`-qualified value, so `emitArithmetic` can
     // decorate them with `NoContraction` even when the global floating-point mode is not
@@ -10574,6 +10616,14 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         // callers -- would require specializing the callee, which is out of scope here. (A
         // `precise` global variable is likewise not covered: by the time the SPIR-V emitter
         // runs, its decoration is no longer reachable from the module's global insts.)
+        //
+        // A `precise` qualifier on a struct *field* decorates the field's `IRStructKey`,
+        // which lives outside any function body, so no function-body instruction carries
+        // the decoration. Values of such a struct type (or pointers to it, e.g. the local
+        // variable a `precise` field is stored through) are seeded instead: any aggregate
+        // holding a `precise` member must have that member's contribution protected, and
+        // the backward walk already over-approximates from aggregates to their whole
+        // initializer.
         for (auto globalInst : m_irModule->getGlobalInsts())
         {
             auto func = as<IRGlobalValueWithCode>(globalInst);
@@ -10581,7 +10631,8 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
                 continue;
             for (auto block : func->getBlocks())
                 for (auto inst : block->getChildren())
-                    if (inst->findDecoration<IRPreciseDecoration>())
+                    if (inst->findDecoration<IRPreciseDecoration>() ||
+                        typeContainsPreciseMember(inst->getDataType()))
                         enqueue(inst);
         }
 
