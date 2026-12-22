@@ -4264,6 +4264,15 @@ void legalizeEntryPointParameterForGLSL(
         auto localVariable = builder->emitVar(valueType);
         auto localVal = ScalarizedVal::address(localVariable);
 
+        // The parameter is destroyed below, so a `precise` qualifier on it would be
+        // lost; the local variable replaces it as the value the user-written output
+        // flows through, so it must carry the qualifier for the backends that
+        // propagate precision from it (SPIR-V `NoContraction`).
+        if (pp->findDecoration<IRPreciseDecoration>())
+        {
+            builder->addSimpleDecoration<IRPreciseDecoration>(localVariable);
+        }
+
         if (const auto inOutType = as<IRBorrowInOutParamType>(paramType); inOutType)
         {
             // In the `in out` case we need to declare two
